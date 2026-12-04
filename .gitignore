@@ -2,6 +2,8 @@ node_modules/
 .next/
 .env*
 !.env.example
+.local-admin-password.txt
+.local-admin-hash.txt
 *.xlsx
 *.xls
 *.pptx

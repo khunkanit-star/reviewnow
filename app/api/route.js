@@ -1,7 +1,7 @@
 import { NextResponse } from 'next/server';
 import { cookies } from 'next/headers';
 import { randomInt, randomUUID } from 'node:crypto';
-import nodemailer from 'nodemailer';
+import { sendSignInCode } from '../../lib/mail';
 import { readWorkbook, preview, parse, parseAdditional, parseRmpvReference } from '../../lib/workbook';
 import { fleetSkuReferenceMatches } from '../../lib/fleet-sku-reference';
 import { query, transaction } from '../../lib/db';
@@ -12,6 +12,7 @@ import { extractFailureCases } from '../../lib/failure-cases';
 import { planBreakFixImport, extractClosedMonths } from '../../lib/break-fix-dedup';
 import { planFleetImport, detectFleetSerialColumn } from '../../lib/fleet-import';
 import { user, accessible, hash, otpHash, makeSession } from '../../lib/auth';
+import { verifyAdminPassword } from '../../lib/admin-password';
 
 const ok = data => NextResponse.json(data);
 const fail = (message,status=400) => NextResponse.json({error:message},{status});
@@ -35,13 +36,24 @@ export async function POST(req) {
   const type=req.headers.get('content-type')||''; let body, file;
   if(type.includes('multipart/form-data')){const form=await req.formData();body=Object.fromEntries(form.entries());file=form.get('file');}else body=await req.json();
   const action=body.action;
+  if(action==='admin-password-login') {
+   const email=String(body.email||'').trim().toLowerCase(), password=body.password;
+   if(!emailValid(email)||typeof password!=='string'||password.length>256)return fail('Invalid email or password.',401);
+   const rows=await query("SELECT id FROM users WHERE email=? AND role='admin'",[email]);
+   if(rows.length!==1||!process.env.ADMIN_PASSWORD_HASH||email!==(process.env.ADMIN_PASSWORD_EMAIL||'').trim().toLowerCase())return fail('Invalid email or password.',401);
+   await query('INSERT INTO admin_login_attempts (user_id,attempts,window_start) VALUES (?,1,NOW()) ON DUPLICATE KEY UPDATE attempts=IF(window_start < DATE_SUB(NOW(), INTERVAL 15 MINUTE),1,attempts+1), window_start=IF(window_start < DATE_SUB(NOW(), INTERVAL 15 MINUTE),NOW(),window_start)',[rows[0].id]);
+   const attempts=await query('SELECT attempts FROM admin_login_attempts WHERE user_id=?',[rows[0].id]);
+   if(attempts[0].attempts>5)return fail('Too many attempts. Please wait 15 minutes.',429);
+   if(!verifyAdminPassword(password,process.env.ADMIN_PASSWORD_HASH))return fail('Invalid email or password.',401);
+   await makeSession(rows[0].id); return ok({message:'Signed in'});
+  }
   if(action==='request-code') {
    const email=String(body.email||'').trim().toLowerCase(); if(!emailValid(email))return fail('Enter a valid email address.');
    const rows=await query('SELECT id FROM users WHERE email=?',[email]);
    if(rows.length){ const previous=await query('SELECT requested_at FROM otp_codes WHERE email=? AND requested_at>DATE_SUB(NOW(), INTERVAL 60 SECOND)',[email]); if(previous.length)return fail('Please wait one minute before requesting another code.',429);
     const code=String(randomInt(0,1000000)).padStart(6,'0'); await query('INSERT INTO otp_codes (email,code_hash,expires_at,attempts,requested_at) VALUES (?,?,DATE_ADD(NOW(), INTERVAL 10 MINUTE),0,NOW()) ON DUPLICATE KEY UPDATE code_hash=VALUES(code_hash),expires_at=VALUES(expires_at),attempts=0,requested_at=NOW()',[email,otpHash(email,code)]);
     if(process.env.LOCAL_DEV_OTP==='true' && process.env.NODE_ENV!=='production' && process.env.APP_URL==='http://127.0.0.1:3000') return ok({message:`Local test code: ${code}`});
-    else { if(!process.env.SMTP_HOST||!process.env.SMTP_FROM) throw Error('SMTP not configured'); await nodemailer.createTransport({host:process.env.SMTP_HOST,port:Number(process.env.SMTP_PORT||587),secure:Number(process.env.SMTP_PORT)===465,auth:{user:process.env.SMTP_USER,pass:process.env.SMTP_PASSWORD}}).sendMail({from:process.env.SMTP_FROM,to:email,subject:'Your ReviewNow sign-in code',text:`Your ReviewNow code is ${code}. It expires in 10 minutes.`}); }
+    else { await sendSignInCode(email,code); }
    } return ok({message:'If your email has access, a sign-in code has been sent.'});
   }
   if(action==='verify-code') { const email=String(body.email||'').trim().toLowerCase(),code=String(body.code||''); if(!emailValid(email)||!/^\d{6}$/.test(code))return fail('Invalid email or code.');
